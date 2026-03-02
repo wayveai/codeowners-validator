@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/mail"
 	"strings"
+	"time"
 
 	"github.com/mszostok/codeowners-validator/internal/ctxutil"
 
@@ -176,8 +177,41 @@ func (v *ValidOwner) initOrgListTeams(ctx context.Context) *validateError {
 		PerPage: 100,
 	}
 	for {
-		resultPage, resp, err := v.ghClient.Teams.ListTeams(ctx, v.orgName, req)
-		if err != nil { // TODO(mszostok): implement retry?
+		var resultPage []*github.Team
+		var resp *github.Response
+		var err error
+		maxRetries := 3
+
+		// Retry loop for transient server errors (5xx)
+		for attempt := 0; attempt < maxRetries; attempt++ {
+			if attempt > 0 {
+				// Exponential backoff: 2s, 4s, 8s
+				backoff := time.Duration(2<<uint(attempt-1)) * time.Second
+				select {
+				case <-ctx.Done():
+					return newValidateError("Context cancelled: %v", ctx.Err())
+				case <-time.After(backoff):
+				}
+			}
+
+			resultPage, resp, err = v.ghClient.Teams.ListTeams(ctx, v.orgName, req)
+			if err == nil {
+				break // Success!
+			}
+
+			// Check if error is retryable (5xx server errors)
+			if errResp, ok := err.(*github.ErrorResponse); ok {
+				statusCode := errResp.Response.StatusCode
+				if statusCode >= 500 && statusCode < 600 {
+					continue // Retry on server errors
+				}
+			}
+
+			// Not retryable - break and handle error below
+			break
+		}
+
+		if err != nil {
 			switch err := err.(type) {
 			case *github.ErrorResponse:
 				if err.Response.StatusCode == http.StatusUnauthorized {
@@ -237,8 +271,40 @@ func (v *ValidOwner) validateTeam(ctx context.Context, name string) *validateErr
 	// repo contains the permissions for the team slug given
 	// TODO(mszostok): Switch to GraphQL API, see:
 	//   https://github.com/mszostok/codeowners-validator/pull/62#discussion_r561273525
-	repo, _, err := v.ghClient.Teams.IsTeamRepoBySlug(ctx, v.orgName, team, org, v.orgRepoName)
-	if err != nil { // TODO(mszostok): implement retry?
+	var repo *github.Repository
+	var err error
+	maxRetries := 3
+
+	// Retry loop for transient server errors (5xx)
+	for attempt := 0; attempt < maxRetries; attempt++ {
+		if attempt > 0 {
+			// Exponential backoff: 2s, 4s, 8s
+			backoff := time.Duration(2<<uint(attempt-1)) * time.Second
+			select {
+			case <-ctx.Done():
+				return newValidateError("Context cancelled: %v", ctx.Err())
+			case <-time.After(backoff):
+			}
+		}
+
+		repo, _, err = v.ghClient.Teams.IsTeamRepoBySlug(ctx, v.orgName, team, org, v.orgRepoName)
+		if err == nil {
+			break // Success!
+		}
+
+		// Check if error is retryable (5xx server errors)
+		if errResp, ok := err.(*github.ErrorResponse); ok {
+			statusCode := errResp.Response.StatusCode
+			if statusCode >= 500 && statusCode < 600 {
+				continue // Retry on server errors
+			}
+		}
+
+		// Not retryable - break and handle error below
+		break
+	}
+
+	if err != nil {
 		switch err := err.(type) {
 		case *github.ErrorResponse:
 			switch err.Response.StatusCode {
@@ -298,8 +364,39 @@ func (v *ValidOwner) validateGitHubUser(ctx context.Context, name string) *valid
 	}
 
 	userName := strings.TrimPrefix(name, "@")
-	_, _, err := v.ghClient.Users.Get(ctx, userName)
-	if err != nil { // TODO(mszostok): implement retry?
+	var err error
+	maxRetries := 3
+
+	// Retry loop for transient server errors (5xx)
+	for attempt := 0; attempt < maxRetries; attempt++ {
+		if attempt > 0 {
+			// Exponential backoff: 2s, 4s, 8s
+			backoff := time.Duration(2<<uint(attempt-1)) * time.Second
+			select {
+			case <-ctx.Done():
+				return newValidateError("Context cancelled: %v", ctx.Err())
+			case <-time.After(backoff):
+			}
+		}
+
+		_, _, err = v.ghClient.Users.Get(ctx, userName)
+		if err == nil {
+			break // Success!
+		}
+
+		// Check if error is retryable (5xx server errors)
+		if errResp, ok := err.(*github.ErrorResponse); ok {
+			statusCode := errResp.Response.StatusCode
+			if statusCode >= 500 && statusCode < 600 {
+				continue // Retry on server errors
+			}
+		}
+
+		// Not retryable - break and handle error below
+		break
+	}
+
+	if err != nil {
 		switch err := err.(type) {
 		case *github.ErrorResponse:
 			if err.Response.StatusCode == http.StatusNotFound {
